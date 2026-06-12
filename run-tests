@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+#
+# Run the bats test suite, in parallel when GNU parallel is available.
+#
+# bats --jobs requires GNU parallel, which often isn't first in PATH
+# (moreutils ships an incompatible `parallel`). Prepend known keg paths
+# so a keg-only install (brew install parallel; brew unlink parallel) works.
+
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+for keg in /opt/homebrew/opt/parallel/bin /usr/local/opt/parallel/bin; do
+  [[ -d "$keg" ]] && PATH="$keg:$PATH"
+done
+
+jobs_flag=()
+if parallel --version 2>/dev/null | grep -q "GNU parallel"; then
+  jobs_flag=(--jobs "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)")
+else
+  echo "run-tests: GNU parallel not found; running serially" >&2
+fi
+
+exec bats "${jobs_flag[@]}" "$@" tests/
