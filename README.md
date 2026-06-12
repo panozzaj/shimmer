@@ -38,7 +38,7 @@ cd shimmer
 ./install.sh
 
 # Add to your shell profile (~/.zshrc):
-export PATH="$HOME/.shimmer:$PATH"
+[[ ":$PATH:" != *":$HOME/.shimmer:"* ]] && export PATH="$HOME/.shimmer:$PATH"
 ```
 
 The installer copies example rules for `heroku` and `fly`. Edit `~/.shimmer/rules/*.json` to customize.
