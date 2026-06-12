@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+#
+# shimmer: A shared gatekeeper for restricting commands in AI agent sessions.
+#
+# Commands are controlled via symlinks that point to this script.
+# When invoked as a symlink (e.g., "heroku"), it:
+#   1. If CLAUDECODE is not set: passes through to the real binary (transparent)
+#   2. If CLAUDECODE is set: checks subcommand against rules, blocks or allows
+#
+# When invoked directly as "shimmer", it provides a management CLI:
+#   shimmer add <cmd>       Add a command to manage
+#   shimmer remove <cmd>    Remove a managed command
+#   shimmer list            List managed commands
+#   shimmer test <cmd> ...  Simulate: would this be blocked?
+#   shimmer allowed <cmd>   Show allowed commands
+#   shimmer install         Set up ~/.shimmer
+#
+# Rules are stored as JSON in a rules/ directory next to this script.
+
+set -euo pipefail
+
+GATE_DIR="$(cd "$(dirname "$0")" && pwd)"
+RULES_DIR="$GATE_DIR/rules"
+
+# --- Utility functions ---
+
+die() { echo "shimmer: $*" >&2; exit 1; }
+
+# Find the real binary for a command, excluding our shims directory.
+# If the rules file specifies a "binary" path, use that instead.
+find_real_binary() {
+  local cmd="$1"
+  local rules_file="$RULES_DIR/$cmd.json"
+
+  # Check for explicit binary in rules
+  if [[ -f "$rules_file" ]] && command -v jq &>/dev/null; then
+    local explicit
+    explicit=$(jq -r '.binary // empty' "$rules_file" 2>/dev/null)
+    if [[ -n "$explicit" ]]; then
+      if [[ -x "$explicit" ]]; then
+        echo "$explicit"
+        return 0
+      else
+        die "configured binary '$explicit' for '$cmd' not found or not executable"
+      fi
+    fi
+  fi
+
+  # Search PATH excluding our shims directory
+  local real_path
+  real_path=$(
+    PATH=$(echo "$PATH" | tr ':' '\n' | grep -v "^${GATE_DIR}$" | paste -sd: -) \
+    command -v "$cmd" 2>/dev/null
+  ) || true
+
+  if [[ -n "$real_path" ]]; then
+    echo "$real_path"
+    return 0
+  fi
+
+  die "real binary for '$cmd' not found in PATH (excluding $GATE_DIR)"
+}
+
+# Extract positional args from the command line, skipping flags.
+# Returns all positional args space-separated so callers can match multi-level
+# subcommands (e.g. "machine list" for "fly machine list").
+# Reads flag_args from the rules file to know which flags consume a value.
+extract_subcommand() {
+  local cmd="$1"
+  shift
+  local rules_file="$RULES_DIR/$cmd.json"
+
+  # Load flag_args that consume a value (e.g., -a, --app)
+  local -a flag_args=()
+  if [[ -f "$rules_file" ]] && command -v jq &>/dev/null; then
+    while IFS= read -r flag; do
+      [[ -n "$flag" ]] && flag_args+=("$flag")
+    done < <(jq -r '.flag_args[]? // empty' "$rules_file" 2>/dev/null)
+  fi
+
+  # Default flag_args if none specified
+  if [[ ${#flag_args[@]} -eq 0 ]]; then
+    flag_args=(-a --app -r --remote -t --team --space --region --namespace -n)
+  fi
+
+  local -a positionals=()
+  local skip_next=false
+  for arg in "$@"; do
+    if $skip_next; then
+      skip_next=false
+      continue
+    fi
+
+    # Check if this flag takes a value argument
+    local is_flag_arg=false
+    for fa in "${flag_args[@]}"; do
+      if [[ "$arg" == "$fa" ]]; then
+        is_flag_arg=true
+        skip_next=true
+        break
+      fi
+      # Handle --flag=value form
+      if [[ "$arg" == "$fa="* ]]; then
+        is_flag_arg=true
+        break
+      fi
+    done
+    $is_flag_arg && continue
+
+    # Skip other flags
+    [[ "$arg" == -* ]] && continue
+
+    positionals+=("$arg")
+  done
+
+  echo "${positionals[*]:-}"
+}
+
+# Check if a subcommand is allowed based on rules.
+# Supports multi-level subcommands: for "machine list", tries matching
+# "machine list" first, then "machine". Longest match wins.
+check_allowed() {
+  local cmd="$1"
+  local subcmd="$2"
+  local rules_file="$RULES_DIR/$cmd.json"
+
+  # No rules file = block everything in Claude mode (safe default)
+  if [[ ! -f "$rules_file" ]]; then
+    echo "BLOCKED"
+    return
+  fi
+
+  if ! command -v jq &>/dev/null; then
+    die "jq is required for rule evaluation. Install with: brew install jq"
+  fi
+
+  local mode
+  mode=$(jq -r '.mode // "allowlist"' "$rules_file")
+
+  # Empty subcommand (bare command like "heroku" or "heroku --help") — allow through
+  if [[ -z "$subcmd" ]]; then
+    echo "ALLOWED"
+    return
+  fi
+
+  # Try progressively shorter prefixes: "machine list" -> "machine"
+  # Longest match wins, so a rule for "machine list" takes priority over "machine".
+  local try="$subcmd"
+  local found=""
+  while [[ -n "$try" ]]; do
+    found=$(jq -r --arg cmd "$try" '.commands[]? | select(. == $cmd)' "$rules_file")
+    if [[ -n "$found" ]]; then
+      break
+    fi
+    # Remove the last word to try a shorter prefix
+    local shorter="${try% *}"
+    # If nothing was removed, we've tried the single-word form — stop
+    if [[ "$shorter" == "$try" ]]; then
+      break
+    fi
+    try="$shorter"
+  done
+
+  case "$mode" in
+    allowlist)
+      if [[ -n "$found" ]]; then
+        echo "ALLOWED"
+      else
+        echo "BLOCKED"
+      fi
+      ;;
+    denylist)
+      if [[ -n "$found" ]]; then
+        echo "BLOCKED"
+      else
+        echo "ALLOWED"
+      fi
+      ;;
+    *)
+      die "unknown mode '$mode' in $rules_file (expected allowlist or denylist)"
+      ;;
+  esac
+}
+
+# Print block message and exit
+block_and_exit() {
+  local cmd="$1"
+  local subcmd="$2"
+  local rules_file="$RULES_DIR/$cmd.json"
+
+  local msg="BLOCKED: '$cmd $subcmd' is not allowed in Claude Code sessions."
+
+  # Custom message from rules
+  if [[ -f "$rules_file" ]] && command -v jq &>/dev/null; then
+    local custom
+    custom=$(jq -r '.block_message // empty' "$rules_file" 2>/dev/null)
+    if [[ -n "$custom" ]]; then
+      msg=$(echo "$custom" | sed "s/{cmd}/$subcmd/g" | sed "s/{tool}/$cmd/g")
+    fi
+  fi
+
+  echo "$msg" >&2
+  echo "Run 'shimmer allowed $cmd' for the list of allowed commands." >&2
+  echo "Ask the human to run this directly." >&2
+  exit 1
+}
+
+# --- Gatekeeper mode (invoked via symlink) ---
+
+run_as_gate() {
+  local cmd_name
+  cmd_name=$(basename "$0")
+
+  # Not in Claude Code? Pass through transparently.
+  if [[ -z "${CLAUDECODE:-}" ]]; then
+    local real_bin
+    real_bin=$(find_real_binary "$cmd_name")
+    exec "$real_bin" "$@"
+  fi
+
+  # In Claude Code: check rules
+  local subcmd
+  subcmd=$(extract_subcommand "$cmd_name" "$@")
+
+  local verdict
+  verdict=$(check_allowed "$cmd_name" "$subcmd")
+
+  if [[ "$verdict" == "ALLOWED" ]]; then
+    local real_bin
+    real_bin=$(find_real_binary "$cmd_name")
+    exec "$real_bin" "$@"
+  else
+    block_and_exit "$cmd_name" "$subcmd"
+  fi
+}
+
+# --- CLI management mode (invoked as "shimmer") ---
+
+cmd_install() {
+  local shims_dir="${1:-$HOME/.shimmer}"
+
+  mkdir -p "$shims_dir/rules"
+
+  # Copy shimmer to shims dir if not already there
+  if [[ "$(cd "$shims_dir" && pwd)" != "$GATE_DIR" ]]; then
+    cp "$GATE_DIR/shimmer" "$shims_dir/shimmer"
+    chmod +x "$shims_dir/shimmer"
+    # Copy existing rules
+    if [[ -d "$RULES_DIR" ]]; then
+      cp "$RULES_DIR"/*.json "$shims_dir/rules/" 2>/dev/null || true
+    fi
+  fi
+
+  echo "Installed to $shims_dir"
+  echo ""
+  echo "Add this to your shell profile (~/.zshrc or ~/.bashrc):"
+  echo "  export PATH=\"$shims_dir:\$PATH\""
+  echo ""
+  echo "Then add commands with:"
+  echo "  shimmer add <command>"
+}
+
+cmd_add() {
+  local cmd="${1:-}"
+  [[ -z "$cmd" ]] && die "usage: shimmer add <command> [--mode allowlist|denylist] [--commands cmd1,cmd2,...] [--binary /path/to/real/binary]"
+
+  shift
+  local mode="allowlist"
+  local commands=""
+  local binary=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --mode) mode="$2"; shift 2 ;;
+      --commands) commands="$2"; shift 2 ;;
+      --binary) binary="$2"; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  if ! command -v jq &>/dev/null; then
+    die "jq is required. Install with: brew install jq"
+  fi
+
+  mkdir -p "$RULES_DIR"
+
+  # Build commands array
+  local cmds_json="[]"
+  if [[ -n "$commands" ]]; then
+    cmds_json=$(echo "$commands" | tr ',' '\n' | jq -R . | jq -s .)
+  fi
+
+  # Build rules JSON
+  local rules
+  rules=$(jq -n \
+    --arg mode "$mode" \
+    --argjson commands "$cmds_json" \
+    --arg binary "$binary" \
+    '{mode: $mode, commands: $commands} + (if $binary != "" then {binary: $binary} else {} end)'
+  )
+
+  echo "$rules" > "$RULES_DIR/$cmd.json"
+
+  # Create symlink
+  local symlink_path="$GATE_DIR/$cmd"
+  if [[ ! -L "$symlink_path" ]]; then
+    ln -s shimmer "$symlink_path"
+    echo "Created symlink: $symlink_path -> shimmer"
+  fi
+
+  echo "Added '$cmd' (mode: $mode, ${commands:-no commands yet})"
+  echo "Rules: $RULES_DIR/$cmd.json"
+}
+
+cmd_remove() {
+  local cmd="${1:-}"
+  [[ -z "$cmd" ]] && die "usage: shimmer remove <command>"
+
+  rm -f "$RULES_DIR/$cmd.json"
+  rm -f "$GATE_DIR/$cmd"
+  echo "Removed '$cmd'"
+}
+
+cmd_list() {
+  if ! command -v jq &>/dev/null; then
+    die "jq is required. Install with: brew install jq"
+  fi
+
+  if [[ ! -d "$RULES_DIR" ]] || ! ls "$RULES_DIR"/*.json &>/dev/null; then
+    echo "No commands managed. Use 'shimmer add <command>' to add one."
+    return
+  fi
+
+  printf "%-15s %-10s %s\n" "COMMAND" "MODE" "RULES"
+  printf "%-15s %-10s %s\n" "-------" "----" "-----"
+  for rules_file in "$RULES_DIR"/*.json; do
+    local cmd
+    cmd=$(basename "$rules_file" .json)
+    local mode count
+    mode=$(jq -r '.mode // "allowlist"' "$rules_file")
+    count=$(jq -r '.commands | length' "$rules_file")
+    printf "%-15s %-10s %s commands\n" "$cmd" "$mode" "$count"
+  done
+}
+
+cmd_test() {
+  local cmd="${1:-}"
+  [[ -z "$cmd" ]] && die "usage: shimmer test <command> [subcommand] [args...]"
+  shift
+
+  local subcmd
+  subcmd=$(extract_subcommand "$cmd" "$@")
+
+  local verdict
+  verdict=$(check_allowed "$cmd" "$subcmd")
+
+  if [[ "$verdict" == "ALLOWED" ]]; then
+    echo "ALLOWED: '$cmd${subcmd:+ $subcmd}' would be permitted in Claude Code sessions"
+  else
+    echo "BLOCKED: '$cmd${subcmd:+ $subcmd}' would be blocked in Claude Code sessions"
+  fi
+}
+
+cmd_allowed() {
+  local cmd="${1:-}"
+  [[ -z "$cmd" ]] && die "usage: shimmer allowed <command>"
+
+  local rules_file="$RULES_DIR/$cmd.json"
+  [[ ! -f "$rules_file" ]] && die "no rules found for '$cmd'"
+
+  if ! command -v jq &>/dev/null; then
+    die "jq is required. Install with: brew install jq"
+  fi
+
+  local mode
+  mode=$(jq -r '.mode // "allowlist"' "$rules_file")
+
+  if [[ "$mode" == "allowlist" ]]; then
+    echo "Allowed commands for '$cmd' (allowlist mode):"
+  else
+    echo "Blocked commands for '$cmd' (denylist mode — everything else is allowed):"
+  fi
+  echo ""
+  jq -r '.commands[]?' "$rules_file" | sort | sed 's/^/  /'
+  echo ""
+}
+
+cmd_help() {
+  cat <<'HELP'
+shimmer — command gatekeeper for AI agent sessions
+
+When invoked via symlink (e.g., as "heroku"):
+  Transparent passthrough when CLAUDECODE is not set.
+  Checks rules and blocks/allows when CLAUDECODE=1.
+
+Management commands:
+  shimmer install [dir]           Set up shims directory (default: ~/.shimmer)
+  shimmer add <cmd> [options]     Add a command to manage
+    --mode allowlist|denylist       Rule mode (default: allowlist)
+    --commands cmd1,cmd2,...         Comma-separated subcommands
+    --binary /path/to/binary        Explicit path to real binary
+  shimmer remove <cmd>            Remove a managed command
+  shimmer list                    List managed commands
+  shimmer test <cmd> [args...]    Simulate: would this be blocked?
+  shimmer allowed <cmd>           Show allowed/blocked commands
+
+Examples:
+  shimmer add heroku --mode allowlist --commands "apps,ps,pg:info,status"
+  shimmer add kubectl --mode denylist --commands "delete,drain,apply"
+  shimmer test heroku push
+  shimmer test heroku ps
+HELP
+}
+
+# --- Main dispatch ---
+
+main() {
+  local invoked_as
+  invoked_as=$(basename "$0")
+
+  # If invoked via symlink (not as "shimmer"), act as gatekeeper
+  if [[ "$invoked_as" != "shimmer" ]]; then
+    run_as_gate "$@"
+    return
+  fi
+
+  # Otherwise, CLI management mode
+  local subcmd="${1:-help}"
+  shift || true
+
+  case "$subcmd" in
+    install) cmd_install "$@" ;;
+    add)     cmd_add "$@" ;;
+    remove)  cmd_remove "$@" ;;
+    list)    cmd_list "$@" ;;
+    test)    cmd_test "$@" ;;
+    allowed) cmd_allowed "$@" ;;
+    help|--help|-h) cmd_help ;;
+    *) die "unknown command: $subcmd (try 'shimmer help')" ;;
+  esac
+}
+
+main "$@"
