@@ -207,18 +207,37 @@ block_and_exit() {
 
 # --- Gatekeeper mode (invoked via symlink) ---
 
+warn_shadowed_shims() {
+  local current_cmd="$1"
+  for shim in "$GATE_DIR"/*; do
+    [[ -L "$shim" ]] || continue
+    local name
+    name=$(basename "$shim")
+    [[ "$name" == "$current_cmd" ]] && continue
+    local resolved
+    resolved=$(command -v "$name" 2>/dev/null || true)
+    if [[ -n "$resolved" && "$resolved" != "$GATE_DIR/$name" ]]; then
+      echo "shimmer: WARNING '$name' resolves to $resolved, not shimmer. Run 'shimmer doctor' for details." >&2
+      return
+    fi
+  done
+}
+
 run_as_gate() {
   local cmd_name
   cmd_name=$(basename "$0")
 
   # Not in Claude Code? Pass through transparently.
   if [[ -z "${CLAUDECODE:-}" ]]; then
+    warn_shadowed_shims "$cmd_name"
     local real_bin
     real_bin=$(find_real_binary "$cmd_name")
     exec "$real_bin" "$@"
   fi
 
   # In Claude Code: check rules
+  warn_shadowed_shims "$cmd_name"
+
   local subcmd
   subcmd=$(extract_subcommand "$cmd_name" "$@")
 
@@ -385,6 +404,74 @@ cmd_allowed() {
   echo ""
 }
 
+cmd_doctor() {
+  local ok=true
+
+  echo "shimmer doctor"
+  echo "=============="
+  echo ""
+
+  # Check jq
+  if command -v jq &>/dev/null; then
+    echo "OK  jq found: $(command -v jq)"
+  else
+    echo "ERR jq not found (brew install jq)"
+    ok=false
+  fi
+
+  # Check shimmer is in PATH
+  local shimmer_in_path
+  shimmer_in_path=$(command -v shimmer 2>/dev/null || true)
+  if [[ -n "$shimmer_in_path" ]]; then
+    echo "OK  shimmer in PATH: $shimmer_in_path"
+  else
+    echo "ERR shimmer not found in PATH"
+    ok=false
+  fi
+
+  # Check each managed command's shim shadows the real binary
+  if [[ -d "$RULES_DIR" ]] && ls "$RULES_DIR"/*.json &>/dev/null; then
+    echo ""
+    for rules_file in "$RULES_DIR"/*.json; do
+      local cmd
+      cmd=$(basename "$rules_file" .json)
+
+      # Check symlink exists
+      if [[ ! -L "$GATE_DIR/$cmd" ]]; then
+        echo "ERR $cmd: no symlink in $GATE_DIR (run: shimmer add $cmd)"
+        ok=false
+        continue
+      fi
+
+      # Check which binary PATH resolves
+      local resolved
+      resolved=$(command -v "$cmd" 2>/dev/null || true)
+      if [[ -z "$resolved" ]]; then
+        echo "ERR $cmd: not found in PATH at all"
+        ok=false
+      elif [[ "$resolved" == "$GATE_DIR/$cmd" ]]; then
+        echo "OK  $cmd -> shimmer (shadows real binary)"
+      else
+        echo "ERR $cmd: resolves to $resolved (not shimmer)"
+        echo "    shimmer shim is at $GATE_DIR/$cmd but something earlier in PATH shadows it"
+        echo "    Move the shimmer PATH entry earlier in your shell profile"
+        ok=false
+      fi
+    done
+  else
+    echo ""
+    echo "    No managed commands yet. Use 'shimmer add <command>'."
+  fi
+
+  echo ""
+  if $ok; then
+    echo "All checks passed."
+  else
+    echo "Some checks failed — see ERR lines above."
+    return 1
+  fi
+}
+
 cmd_help() {
   cat <<'HELP'
 shimmer — command gatekeeper for AI agent sessions
@@ -403,6 +490,7 @@ Management commands:
   shimmer list                    List managed commands
   shimmer test <cmd> [args...]    Simulate: would this be blocked?
   shimmer allowed <cmd>           Show allowed/blocked commands
+  shimmer doctor                  Check installation health
 
 Examples:
   shimmer add heroku --mode allowlist --commands "apps,ps,pg:info,status"
@@ -435,6 +523,7 @@ main() {
     list)    cmd_list "$@" ;;
     test)    cmd_test "$@" ;;
     allowed) cmd_allowed "$@" ;;
+    doctor|dr) cmd_doctor "$@" ;;
     help|--help|-h) cmd_help ;;
     *) die "unknown command: $subcmd (try 'shimmer help')" ;;
   esac
