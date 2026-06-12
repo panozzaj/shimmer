@@ -450,7 +450,7 @@ cmd_doctor() {
         echo "ERR $cmd: not found in PATH at all"
         ok=false
       elif [[ "$resolved" == "$GATE_DIR/$cmd" ]]; then
-        echo "OK  $cmd -> shimmer (shadows real binary)"
+        printf 'OK  %s ->\t%s (shadows real binary)\n' "$cmd" "$resolved"
       else
         echo "ERR $cmd: resolves to $resolved (not shimmer)"
         echo "    shimmer shim is at $GATE_DIR/$cmd but something earlier in PATH shadows it"
