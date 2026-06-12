@@ -35,11 +35,21 @@ AI agents run shell commands. Some CLI tools have a mix of safe read-only comman
 ```bash
 git clone <this-repo>
 cd shimmer
-./install.sh
-
-# Add to your shell profile (~/.zshrc):
-[[ ":$PATH:" != *":$HOME/.shimmer:"* ]] && export PATH="$HOME/.shimmer:$PATH"
+./install.sh          # copies files to ~/.shimmer
+./install.sh --link   # or symlink back to repo (edits take effect immediately)
 ```
+
+Add to **both** shell config files so shimmer is first in PATH everywhere:
+
+```bash
+# ~/.zshenv — needed for non-interactive shells (e.g. Claude Code's bash tool)
+export PATH="$HOME/.shimmer:${PATH//$HOME\/.shimmer:/}"
+
+# ~/.zshrc (at the very end) — re-prepend after macOS path_helper reorders PATH
+export PATH="$HOME/.shimmer:${PATH//$HOME\/.shimmer:/}"
+```
+
+Verify with `shimmer doctor`.
 
 The installer copies example rules for `heroku` and `fly`. Edit `~/.shimmer/rules/*.json` to customize.
 
