@@ -53,6 +53,8 @@ Verify with `shimmer doctor`.
 
 The installer copies example rules for `heroku` and `fly`. Edit `~/.shimmer/rules/*.json` to customize.
 
+When a tool is reachable under more than one name (e.g. `fly` and `flyctl` are the same binary), shim both names and symlink one rules file to the other so the allowlists can't drift: `ln -s fly.json ~/.shimmer/rules/flyctl.json` (the `examples/` directory does the same).
+
 ## Usage
 
 ```bash
